@@ -1,0 +1,20 @@
+name: Lunch Auto Book 8.20 AM
+
+on:
+  schedule:
+    - cron: '50 2 * * 1-6'
+  workflow_dispatch:
+
+jobs:
+  book:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: playwright install chromium --with-deps
+      - run: python bot.py
+        env:
+          FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
