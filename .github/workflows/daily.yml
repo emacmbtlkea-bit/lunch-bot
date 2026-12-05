@@ -1,8 +1,8 @@
-name: Lunch Auto Book 8.20 AM
+name: Lunch Auto Book 6.00 AM
 
 on:
   schedule:
-    - cron: '50 2 * * 1-6'
+    - cron: '30 0 * * 1-6'
   workflow_dispatch:
 
 jobs:
