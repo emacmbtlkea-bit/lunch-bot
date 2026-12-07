@@ -1,8 +1,8 @@
-name: Lunch Auto Book 5.00 AM
+name: Lunch Auto Book 5 Am
 
 on:
   schedule:
-    - cron: '30 23 * * 0-5'
+    - cron: '30 23 * * *'  # 05:00 AM IST Exactly - Inside 05.00 AM to 09.00 AM window
   workflow_dispatch:
 
 jobs:
@@ -10,11 +10,86 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - run: playwright install chromium --with-deps
-      - run: python bot.py
+          node-version: '20'
+
+      - run: npm install playwright firebase-admin
+      - run: npx playwright install chromium --with-deps
+
+      - name: Create auto-book.js
+        run: |
+          cat > auto-book.js << 'EOF'
+          const { chromium } = require('playwright');
+          const admin = require('firebase-admin');
+
+          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+          admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+          const db = admin.firestore();
+          const FORM_URL = process.env.FORM_URL;
+
+          async function logToFirebase(name, status, error = '') {
+            await db.collection('auto_book_log').add({
+              name: name,
+              date: new Date().toISOString().split('T')[0],
+              status: status,
+              error: error,
+              createdAt: new Date()
+            });
+          }
+
+          async function bookOneUser(user, browser) {
+            const page = await browser.newPage();
+            const name = user.name;
+            const categoryKey = user.category;
+            const diningTime = user.diningTime;
+            try {
+              await page.goto(FORM_URL, { waitUntil: 'networkidle', timeout: 60000 });
+
+              // Page 1: Button is "Start now"
+              await page.getByRole('button', { name: /Start now/i }).click();
+              await page.waitForTimeout(2000);
+
+              // Q1: Name - Click box then type
+              const nameBox = page.getByPlaceholder(/Enter your answer/i);
+              await nameBox.click();
+              await nameBox.fill(name);
+
+              // Q2: Category - Partial text from Firebase e.g. Apprentice / On Roll
+              await page.locator(`label:has-text("${categoryKey}")`).first().click();
+
+              // WAIT - Q3 appears only after Category
+              await page.waitForTimeout(3000);
+
+              // Q3: Dining Area - Partial time only e.g. 12.30 PM to 01.00 PM
+              await page.locator(`label:has-text("${diningTime}")`).first().click();
+
+              // Submit
+              await page.getByRole('button', { name: /Submit/i }).click();
+              await page.waitForTimeout(3000);
+
+              console.log(`SUCCESS for ${name}`);
+              await logToFirebase(name, 'success', '');
+            } catch (err) {
+              console.log(`FAILED for ${name}: ${err.message}`);
+              await logToFirebase(name, 'failed', err.message);
+            } finally {
+              await page.close();
+            }
+          }
+
+          (async () => {
+            const browser = await chromium.launch({ headless: true });
+            const snapshot = await db.collection('users').where('autoBook', '==', true).get();
+            for (const doc of snapshot.docs) {
+              await bookOneUser(doc.data(), browser);
+            }
+            await browser.close();
+          })();
+          EOF
+
+      - name: Run Booking
+        run: node auto-book.js
         env:
-          FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FORM_URL: ${{ secrets.FORM_URL }}
