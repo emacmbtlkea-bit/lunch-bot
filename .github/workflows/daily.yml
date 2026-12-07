@@ -75,7 +75,6 @@ jobs:
               }
 
               // ===== PAGE 1 - START PAGE =====
-              // Title: "Daily Lunch Booking" + white "Start now" button bottom-left
               console.log('PAGE 1 - Looking for Start now');
               const startBtn = page.getByRole('button', { name: /Start now/i });
               if (await startBtn.count() > 0) {
@@ -94,24 +93,32 @@ jobs:
                 }
               }
 
-              // ===== PAGE 2 - ALL IN ONE PAGE - NO NEXT BUTTON =====
-              // 1. Name  2. Category  3. Dining Area  4. Submit
+              // ===== PAGE 2 =====
+              // 1. Enter the Name * -> [ Enter your answer ]
+              // 2. Category * -> 4 circles
+              // 3. Dining Area -> HIDDEN, appears ONLY after Category Option 1 or 2
+              // Submit button
 
-              // 1. NAME
-              const inputs = page.locator('input[type="text"], textarea');
-              if (await inputs.count() > 0) {
-                await inputs.first().scrollIntoViewIfNeeded();
-                await inputs.first().click();
-                await inputs.first().fill(name);
-                console.log(`Filled Name: ${name}`);
-                await page.waitForTimeout(1000);
-              } else {
-                throw new Error('Name input not found on Page 2');
+              // 1. NAME - BY PLACEHOLDER, NOT BY input[type="text"]
+              // Screenshot: Name box placeholder = "Enter your answer"
+              console.log('PAGE 2 - Filling Name via placeholder Enter your answer');
+              await page.waitForTimeout(2000);
+              const nameBox = page.getByPlaceholder('Enter your answer').first();
+              const nameCount = await page.getByPlaceholder('Enter your answer').count();
+              console.log(`Enter your answer boxes found: ${nameCount}`);
+              if (nameCount === 0) {
+                const txt = await page.locator('body').innerText();
+                console.log('PAGE 2 TEXT: ' + txt.substring(0, 1000));
+                throw new Error('Name box Enter your answer not found');
               }
+              await nameBox.scrollIntoViewIfNeeded();
+              await nameBox.click({ timeout: 10000 });
+              await nameBox.fill(name);
+              console.log(`Filled Name: ${name}`);
+              await page.waitForTimeout(1000);
 
               // 2. CATEGORY - Click CIRCLE by INDEX, not by text
-              // Text "On Roll..." appears TWICE (Q2 option + Q3 title) so getByText clicks wrong one
-              // Index order:
+              // Text appears TWICE, so getByText clicks wrong one
               // 0 = Apprentice / NAPS / TPC (Authentic) / Admin based Contract Workmen -> OPTION 1
               // 1 = On Roll / Interns / GET / DET -> OPTION 2
               // 2 = Contract Workmen
@@ -134,25 +141,43 @@ jobs:
 
               await radiosBefore.nth(catIdx).scrollIntoViewIfNeeded();
               await radiosBefore.nth(catIdx).click({ force: true, timeout: 10000 });
-              await page.waitForTimeout(2500);
+              await page.waitForTimeout(1500);
 
               const catChecked = await page.locator('input[type="radio"]').nth(catIdx).isChecked().catch(() => false);
               console.log(`Category Option ${catIdx + 1} checked = ${catChecked} for FULL "${formCategory}"`);
               if (!catChecked) throw new Error(`Category circle not checked for FULL "${formCategory}"`);
 
-              // 3. DINING - Click CIRCLE of FULL long line
+              // 3. DINING - APPEARS ONLY AFTER CATEGORY OPTION 1 OR 2
+              // WAIT for Dining to appear - DO NOT click immediately
+              console.log('WAIT - Dining appears only after Category, waiting 4 sec...');
+              await page.waitForTimeout(4000);
+
+              // Wait until Dining Area text appears
+              try {
+                await page.getByText(/Dining/i).first().waitFor({ timeout: 10000 });
+                console.log('Dining Area text appeared');
+              } catch (e) {
+                console.log('Dining Area text wait timeout, checking radios');
+              }
+              await page.waitForTimeout(2000);
+
               // Firebase dining is FULL:
               // Trainee: "Ground floor - West Side - Admin Food Court 1 / Time: 12.30 PM to 01.00 PM"
               // On-Roll: "Ground floor - West Side - Admin Food Court 1 / Time: 01.00 PM to 01.30 PM"
-              // Bot does NOT type time, bot clicks ○ circle of that FULL line
               console.log(`Dining FULL from Firebase: "${formDining}"`);
 
               let radiosAfter = page.locator('input[type="radio"]');
               let totalAfter = await radiosAfter.count();
-              console.log(`After Category - Total radios: ${totalAfter}`);
+              console.log(`After Category - Total radios: ${totalAfter} (Before: ${totalBefore}, Dining added: ${totalAfter - totalBefore})`);
+              if (totalAfter <= totalBefore) {
+                const txt2 = await page.locator('body').innerText();
+                console.log('PAGE AFTER CATEGORY TEXT: ' + txt2.substring(0, 1500));
+                throw new Error(`Dining did NOT appear after Category for "${formDining}" - total radios same`);
+              }
+
               const diningIdx = totalAfter - 1; // Dining is LAST circle
 
-              // Verify FULL line is on page - check Ground floor + Time part (full line may wrap in 2 lines)
+              // Verify FULL line is on page - check Ground floor + Time part
               const diningTimePart = formDining.includes('12.30') ? '12.30 PM to 01.00 PM' : '01.00 PM to 01.30 PM';
               const pageTextAfter = await page.locator('body').innerText();
               if (!pageTextAfter.includes('Ground floor') || !pageTextAfter.includes(diningTimePart)) {
@@ -169,7 +194,7 @@ jobs:
               console.log(`Dining FULL circle checked = ${diningChecked} for "${formDining}"`);
               if (!diningChecked) throw new Error(`Dining circle not checked for FULL "${formDining}"`);
 
-              // 4. SUBMIT - Same Page 2
+              // 4. SUBMIT - Same Page 2, Blue button
               const submitBtn = page.getByRole('button', { name: /Submit/i });
               if (await submitBtn.count() > 0) {
                 await submitBtn.first().scrollIntoViewIfNeeded();
