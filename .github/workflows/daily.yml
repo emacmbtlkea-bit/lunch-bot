@@ -1,8 +1,11 @@
-name: Lunch Auto Book 5 Am
+name: Lunch Auto Book 5 to 9 AM
 
 on:
   schedule:
-    - cron: '30 23 * * *'  # 05:00 AM IST Exactly - Inside 05.00 AM to 09.00 AM window
+    # 5:00 AM IST = 23:30 UTC previous day
+    - cron: '30 23 * * *'
+    # 5:30 AM to 9:00 AM IST = 00:00 to 03:30 UTC
+    - cron: '0,30 0-3 * * *'
   workflow_dispatch:
 
 jobs:
@@ -28,63 +31,122 @@ jobs:
           const db = admin.firestore();
           const FORM_URL = process.env.FORM_URL;
 
+          // TODAY in IST - Important, GitHub is UTC, we need IST date
+          function getTodayIST() {
+            const now = new Date();
+            const ist = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
+            return ist.toISOString().split('T')[0]; // YYYY-MM-DD
+          }
+
           async function logToFirebase(name, status, error = '') {
             await db.collection('auto_book_log').add({
               name: name,
-              date: new Date().toISOString().split('T')[0],
+              date: getTodayIST(),
               status: status,
               error: error,
               createdAt: new Date()
             });
           }
 
+          // Get time from dining: "Ground floor... / Time: 12.30 PM to 01.00 PM" -> "12.30 PM to 01.00 PM"
+          function getTimeKey(dining) {
+            if (!dining) return '';
+            const m = dining.match(/(\d{1,2}\.\d{2}\s*PM\s*to\s*\d{1,2}\.\d{2}\s*PM)/);
+            if (m) return m[1];
+            const m2 = dining.match(/Time:\s*(.*)/);
+            if (m2) return m2[1].trim();
+            return dining;
+          }
+
           async function bookOneUser(user, browser) {
             const page = await browser.newPage();
-            const name = user.name;
-            const categoryKey = user.category;
-            const diningTime = user.diningTime;
+            const name = user.name || user.displayName || '';
+            const category = user.categoryShort || user.categoryFull || '';
+            const diningTime = getTimeKey(user.dining || user.diningArea || '');
             try {
+              console.log(`Booking for ${name} | Category: ${category} | Time: ${diningTime}`);
               await page.goto(FORM_URL, { waitUntil: 'networkidle', timeout: 60000 });
-
-              // Page 1: Button is "Start now"
+              const bodyText = await page.locator('body').innerText();
+              // FORM CLOSED CHECK - WAIT MODE
+              if (/not accepting|closed|no longer accepting|form is closed/i.test(bodyText)) {
+                console.log(`FORM CLOSED for ${name} - will retry at next 30 min`);
+                await logToFirebase(name, 'form-closed-will-retry', 'Form closed at this time');
+                await page.close();
+                return;
+              }
               await page.getByRole('button', { name: /Start now/i }).click();
               await page.waitForTimeout(2000);
-
-              // Q1: Name - Click box then type
               const nameBox = page.getByPlaceholder(/Enter your answer/i);
               await nameBox.click();
               await nameBox.fill(name);
-
-              // Q2: Category - Partial text from Firebase e.g. Apprentice / On Roll
-              await page.locator(`label:has-text("${categoryKey}")`).first().click();
-
-              // WAIT - Q3 appears only after Category
+              // Category - use categoryShort
+              await page.locator(`label:has-text("${category}")`).first().click();
               await page.waitForTimeout(3000);
-
-              // Q3: Dining Area - Partial time only e.g. 12.30 PM to 01.00 PM
+              // Dining Time
               await page.locator(`label:has-text("${diningTime}")`).first().click();
-
-              // Submit
               await page.getByRole('button', { name: /Submit/i }).click();
               await page.waitForTimeout(3000);
-
               console.log(`SUCCESS for ${name}`);
               await logToFirebase(name, 'success', '');
             } catch (err) {
               console.log(`FAILED for ${name}: ${err.message}`);
-              await logToFirebase(name, 'failed', err.message);
+              await logToFirebase(name, 'failed-will-retry', err.message);
             } finally {
-              await page.close();
+              if (!page.isClosed()) await page.close();
             }
           }
 
           (async () => {
+            const today = getTodayIST();
+            console.log(`Today IST: ${today}`);
             const browser = await chromium.launch({ headless: true });
-            const snapshot = await db.collection('users').where('autoBook', '==', true).get();
-            for (const doc of snapshot.docs) {
-              await bookOneUser(doc.data(), browser);
+
+            const usersSnap = await db.collection('users').get();
+            console.log(`Total users: ${usersSnap.size}`);
+
+            for (const doc of usersSnap.docs) {
+              const user = doc.data();
+              const name = user.name || user.displayName || '';
+              const userId = doc.id;
+
+              // STEP 1: Check bookings - Did user ASK to book today?
+              // We check by date + user. Handles both name and userId fields.
+              let bookedSnap = await db.collection('bookings').where('date', '==', today).where('name', '==', name).get();
+              if (bookedSnap.empty) {
+                bookedSnap = await db.collection('bookings').where('date', '==', today).where('userId', '==', userId).get();
+              }
+              if (bookedSnap.empty) {
+                console.log(`SKIP ${name} - Not selected for today`);
+                continue;
+              }
+              // Check if status is Booked / booked / pending - if status field exists
+              let isBookedAsked = false;
+              bookedSnap.forEach(d => {
+                const data = d.data();
+                const s = (data.status || data.state || 'Booked').toString().toLowerCase();
+                if (s === 'booked' || s === 'pending' || s === 'selected' || s === 'yes' || s === 'green') isBookedAsked = true;
+              });
+              if (!isBookedAsked) {
+                console.log(`SKIP ${name} - Status is not Booked`);
+                continue;
+              }
+
+              // STEP 2: NO DOUBLE ENTRY CHECK - Already success today?
+              const alreadySnap = await db.collection('auto_book_log')
+                .where('date', '==', today)
+                .where('name', '==', name)
+                .where('status', '==', 'success')
+                .get();
+              if (!alreadySnap.empty) {
+                console.log(`SKIP ${name} - Already booked successfully today, no double entry`);
+                continue;
+              }
+
+              // STEP 3: Book now
+              await bookOneUser(user, browser);
             }
             await browser.close();
+            console.log('Done');
           })();
           EOF
 
