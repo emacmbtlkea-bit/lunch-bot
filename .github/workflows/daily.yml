@@ -1,10 +1,9 @@
+
 name: Lunch Auto Book 5 to 9 AM
 
 on:
   schedule:
-    # 5:00 AM IST = 23:30 UTC previous day
     - cron: '30 23 * * *'
-    # 5:30 AM to 9:00 AM IST = 00:00 to 03:30 UTC
     - cron: '0,30 0-3 * * *'
   workflow_dispatch:
 
@@ -26,16 +25,28 @@ jobs:
           const { chromium } = require('playwright');
           const admin = require('firebase-admin');
 
-          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+          // CHECK SECRET
+          const rawKey = process.env.FIREBASE_SERVICE_ACCOUNT;
+          if (!rawKey || rawKey.trim().length < 10) {
+            console.error('ERROR: FIREBASE_SERVICE_ACCOUNT is EMPTY. Length=' + (rawKey ? rawKey.length : 0));
+            console.error('Re-add secret from Firebase > Service accounts > Generate new private key');
+            process.exit(1);
+          }
+          let serviceAccount;
+          try {
+            serviceAccount = JSON.parse(rawKey.trim());
+          } catch(e) {
+            console.error('ERROR: Secret is NOT valid JSON, half pasted. ' + e.message);
+            process.exit(1);
+          }
           admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
           const db = admin.firestore();
-          const FORM_URL = process.env.FORM_URL;
+          let FORM_URL = process.env.FORM_URL; // fallback only, Auto Syn 1 will overwrite
 
-          // TODAY in IST - Important, GitHub is UTC, we need IST date
           function getTodayIST() {
             const now = new Date();
             const ist = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
-            return ist.toISOString().split('T')[0]; // YYYY-MM-DD
+            return ist.toISOString().split('T')[0];
           }
 
           async function logToFirebase(name, status, error = '') {
@@ -48,7 +59,6 @@ jobs:
             });
           }
 
-          // Get time from dining: "Ground floor... / Time: 12.30 PM to 01.00 PM" -> "12.30 PM to 01.00 PM"
           function getTimeKey(dining) {
             if (!dining) return '';
             const m = dining.match(/(\d{1,2}\.\d{2}\s*PM\s*to\s*\d{1,2}\.\d{2}\s*PM)/);
@@ -64,10 +74,9 @@ jobs:
             const category = user.categoryShort || user.categoryFull || '';
             const diningTime = getTimeKey(user.dining || user.diningArea || '');
             try {
-              console.log(`Booking for ${name} | Category: ${category} | Time: ${diningTime}`);
+              console.log(`Booking for ${name} | Category: ${category} | Time: ${diningTime} | Form: ${FORM_URL}`);
               await page.goto(FORM_URL, { waitUntil: 'networkidle', timeout: 60000 });
               const bodyText = await page.locator('body').innerText();
-              // FORM CLOSED CHECK - WAIT MODE
               if (/not accepting|closed|no longer accepting|form is closed/i.test(bodyText)) {
                 console.log(`FORM CLOSED for ${name} - will retry at next 30 min`);
                 await logToFirebase(name, 'form-closed-will-retry', 'Form closed at this time');
@@ -79,10 +88,8 @@ jobs:
               const nameBox = page.getByPlaceholder(/Enter your answer/i);
               await nameBox.click();
               await nameBox.fill(name);
-              // Category - use categoryShort
               await page.locator(`label:has-text("${category}")`).first().click();
               await page.waitForTimeout(3000);
-              // Dining Time
               await page.locator(`label:has-text("${diningTime}")`).first().click();
               await page.getByRole('button', { name: /Submit/i }).click();
               await page.waitForTimeout(3000);
@@ -99,8 +106,34 @@ jobs:
           (async () => {
             const today = getTodayIST();
             console.log(`Today IST: ${today}`);
-            const browser = await chromium.launch({ headless: true });
 
+            // ===== AUTO SYN 1 - START =====
+            // Reads from config / form / url - Same as your Firebase screenshot
+            try {
+              const formDoc = await db.collection('config').doc('form').get();
+              if (formDoc.exists) {
+                const data = formDoc.data();
+                const newUrl = data.url || data.formUrl || data.link;
+                if (newUrl && newUrl.startsWith('http')) {
+                  FORM_URL = newUrl;
+                  console.log('AUTO SYN 1 - Using Form URL from Firebase config/form: ' + FORM_URL);
+                } else {
+                  console.log('AUTO SYN 1 - config/form exists but url field empty, using fallback: ' + FORM_URL);
+                }
+              } else {
+                console.log('AUTO SYN 1 - config/form doc NOT found, using fallback: ' + FORM_URL);
+              }
+            } catch(e) {
+              console.log('AUTO SYN 1 - Failed to read config/form: ' + e.message + ' , using fallback');
+            }
+            // ===== AUTO SYN 1 - END =====
+
+            if (!FORM_URL || !FORM_URL.startsWith('http')) {
+              console.error('ERROR: No valid FORM_URL found. Check config/form/url in Firebase');
+              process.exit(1);
+            }
+
+            const browser = await chromium.launch({ headless: true });
             const usersSnap = await db.collection('users').get();
             console.log(`Total users: ${usersSnap.size}`);
 
@@ -109,8 +142,7 @@ jobs:
               const name = user.name || user.displayName || '';
               const userId = doc.id;
 
-              // STEP 1: Check bookings - Did user ASK to book today?
-              // We check by date + user. Handles both name and userId fields.
+              // STEP 1: Did user ASK to book today?
               let bookedSnap = await db.collection('bookings').where('date', '==', today).where('name', '==', name).get();
               if (bookedSnap.empty) {
                 bookedSnap = await db.collection('bookings').where('date', '==', today).where('userId', '==', userId).get();
@@ -119,7 +151,6 @@ jobs:
                 console.log(`SKIP ${name} - Not selected for today`);
                 continue;
               }
-              // Check if status is Booked / booked / pending - if status field exists
               let isBookedAsked = false;
               bookedSnap.forEach(d => {
                 const data = d.data();
@@ -131,18 +162,17 @@ jobs:
                 continue;
               }
 
-              // STEP 2: NO DOUBLE ENTRY CHECK - Already success today?
+              // STEP 2: Already success today? No double entry
               const alreadySnap = await db.collection('auto_book_log')
                 .where('date', '==', today)
                 .where('name', '==', name)
                 .where('status', '==', 'success')
                 .get();
               if (!alreadySnap.empty) {
-                console.log(`SKIP ${name} - Already booked successfully today, no double entry`);
+                console.log(`SKIP ${name} - Already booked successfully today`);
                 continue;
               }
 
-              // STEP 3: Book now
               await bookOneUser(user, browser);
             }
             await browser.close();
