@@ -1,0 +1,62 @@
+name: Test Check
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install playwright firebase-admin
+      - run: npx playwright install chromium --with-deps
+      - name: Run Test
+        run: |
+          cat > test-check.js << 'EOF'
+          const { chromium } = require('playwright');
+          const admin = require('firebase-admin');
+          (async () => {
+            console.log('--- STEP 1: CHECK FIREBASE SECRET ---');
+            const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+            if (!raw || raw.trim().length < 10) {
+              console.log('FAIL: FIREBASE SECRET IS EMPTY. Length=' + (raw ? raw.length : 0));
+              process.exit(1);
+            }
+            console.log('Secret length = ' + raw.length);
+            try {
+              const sa = JSON.parse(raw.trim());
+              admin.initializeApp({ credential: admin.credential.cert(sa) });
+              console.log('PASS: Firebase JSON is VALID');
+              const db = admin.firestore();
+              const users = await db.collection('users').get();
+              console.log('PASS: Firebase Connected. Total users = ' + users.size);
+            } catch(e) {
+              console.log('FAIL: Firebase JSON is BROKEN - ' + e.message);
+              process.exit(1);
+            }
+            console.log('--- STEP 2: CHECK FORM URL ---');
+            const FORM_URL = process.env.FORM_URL;
+            console.log('Testing URL: ' + FORM_URL);
+            const browser = await chromium.launch({ headless: true });
+            const page = await browser.newPage();
+            try {
+              await page.goto(FORM_URL, { waitUntil: 'networkidle', timeout: 30000 });
+              const text = await page.locator('body').innerText();
+              console.log('Form opened. First 200 chars: ' + text.substring(0,200));
+              if (/not accepting|closed|no longer accepting/i.test(text)) {
+                console.log('NOTE: Form opened but CLOSED now - URL is CORRECT');
+              } else {
+                console.log('PASS: Form opened and ACCEPTING - URL is CORRECT');
+              }
+            } catch(e) {
+              console.log('FAIL: Form URL NOT opening - ' + e.message);
+            }
+            await browser.close();
+            console.log('TEST DONE');
+          })();
+          EOF
+          node test-check.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FORM_URL: https://forms.cloud.microsoft/e/t5Eenha87U
