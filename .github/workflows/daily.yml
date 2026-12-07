@@ -25,23 +25,16 @@ jobs:
           const { chromium } = require('playwright');
           const admin = require('firebase-admin');
 
-          // CHECK SECRET
           const rawKey = process.env.FIREBASE_SERVICE_ACCOUNT;
           if (!rawKey || rawKey.trim().length < 10) {
-            console.error('ERROR: FIREBASE_SERVICE_ACCOUNT is EMPTY. Length=' + (rawKey ? rawKey.length : 0));
-            console.error('Re-add secret from Firebase > Service accounts > Generate new private key');
+            console.error('ERROR: FIREBASE_SERVICE_ACCOUNT is EMPTY');
             process.exit(1);
           }
-          let serviceAccount;
-          try {
-            serviceAccount = JSON.parse(rawKey.trim());
-          } catch(e) {
-            console.error('ERROR: Secret is NOT valid JSON, half pasted. ' + e.message);
-            process.exit(1);
-          }
+          const serviceAccount = JSON.parse(rawKey.trim());
           admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
           const db = admin.firestore();
-          let FORM_URL = process.env.FORM_URL; // fallback only, Auto Syn 1 will overwrite
+
+          let FORM_URL = ''; // NO HARD URL HERE - Will come only from Firebase
 
           function getTodayIST() {
             const now = new Date();
@@ -107,31 +100,22 @@ jobs:
             const today = getTodayIST();
             console.log(`Today IST: ${today}`);
 
-            // ===== AUTO SYN 1 - START =====
-            // Reads from config / form / url - Same as your Firebase screenshot
-            try {
-              const formDoc = await db.collection('config').doc('form').get();
-              if (formDoc.exists) {
-                const data = formDoc.data();
-                const newUrl = data.url || data.formUrl || data.link;
-                if (newUrl && newUrl.startsWith('http')) {
-                  FORM_URL = newUrl;
-                  console.log('AUTO SYN 1 - Using Form URL from Firebase config/form: ' + FORM_URL);
-                } else {
-                  console.log('AUTO SYN 1 - config/form exists but url field empty, using fallback: ' + FORM_URL);
-                }
-              } else {
-                console.log('AUTO SYN 1 - config/form doc NOT found, using fallback: ' + FORM_URL);
-              }
-            } catch(e) {
-              console.log('AUTO SYN 1 - Failed to read config/form: ' + e.message + ' , using fallback');
-            }
-            // ===== AUTO SYN 1 - END =====
-
-            if (!FORM_URL || !FORM_URL.startsWith('http')) {
-              console.error('ERROR: No valid FORM_URL found. Check config/form/url in Firebase');
+            // ===== AUTO SYN 1 - ONLY SOURCE FOR FORM URL =====
+            // Reads from Firebase: config / form / url
+            const formDoc = await db.collection('config').doc('form').get();
+            if (!formDoc.exists) {
+              console.error('ERROR: config/form doc NOT found in Firebase. Please add url field.');
               process.exit(1);
             }
+            const data = formDoc.data();
+            const newUrl = data.url || data.formUrl || data.link;
+            if (!newUrl || !newUrl.startsWith('http')) {
+              console.error('ERROR: config/form/url is empty or invalid in Firebase. Current value: ' + newUrl);
+              process.exit(1);
+            }
+            FORM_URL = newUrl;
+            console.log('AUTO SYN 1 - Using Form URL from Firebase config/form: ' + FORM_URL);
+            // ===== AUTO SYN 1 - END =====
 
             const browser = await chromium.launch({ headless: true });
             const usersSnap = await db.collection('users').get();
@@ -142,7 +126,6 @@ jobs:
               const name = user.name || user.displayName || '';
               const userId = doc.id;
 
-              // STEP 1: Did user ASK to book today?
               let bookedSnap = await db.collection('bookings').where('date', '==', today).where('name', '==', name).get();
               if (bookedSnap.empty) {
                 bookedSnap = await db.collection('bookings').where('date', '==', today).where('userId', '==', userId).get();
@@ -153,8 +136,8 @@ jobs:
               }
               let isBookedAsked = false;
               bookedSnap.forEach(d => {
-                const data = d.data();
-                const s = (data.status || data.state || 'Booked').toString().toLowerCase();
+                const dData = d.data();
+                const s = (dData.status || dData.state || 'Booked').toString().toLowerCase();
                 if (s === 'booked' || s === 'pending' || s === 'selected' || s === 'yes' || s === 'green') isBookedAsked = true;
               });
               if (!isBookedAsked) {
@@ -162,7 +145,6 @@ jobs:
                 continue;
               }
 
-              // STEP 2: Already success today? No double entry
               const alreadySnap = await db.collection('auto_book_log')
                 .where('date', '==', today)
                 .where('name', '==', name)
@@ -184,4 +166,3 @@ jobs:
         run: node auto-book.js
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          FORM_URL: https://forms.cloud.microsoft/e/t5Eenha87U
