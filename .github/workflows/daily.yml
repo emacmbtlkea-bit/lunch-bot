@@ -1,9 +1,10 @@
+
 name: Auto Book Lunch
 
 on:
   schedule:
-    - cron: '30 23 * * *'    # 5:00 AM IST
-    - cron: '0,30 0-3 * * *' # 5:30, 6:00, 6:30, 7:00, 7:30, 8:00, 8:30, 9:00 AM IST
+    - cron: '30 23 * * *'
+    - cron: '0,30 0-3 * * *'
   workflow_dispatch:
 
 jobs:
@@ -22,32 +23,21 @@ jobs:
           npm install playwright-core firebase-admin
           npx playwright install chromium --with-deps
 
-      - name: Run Auto Booking
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node book.js
-
       - name: Create book.js
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           cat > book.js << 'EOF'
           const { chromium } = require('playwright-core');
           const admin = require('firebase-admin');
-
-          // ---------- Firebase Setup ----------
           const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
           admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
           const db = admin.firestore();
 
-          // ---------- Today's Date in IST ----------
           function getTodayIST() {
             const now = new Date();
             const ist = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
-            return ist.toISOString().split('T')[0]; // Ex: 2026-12-08
+            return ist.toISOString().split('T')[0];
           }
 
-          // ---------- Save Log - 1 Doc Per Person Per Day ----------
           async function logToFirebase(name, status, error = '') {
             const today = getTodayIST();
             const safeName = name.replace(/[^a-zA-Z0-9]/g, '_');
@@ -55,39 +45,58 @@ jobs:
             await db.collection('auto_book_log').doc(docId).set({
               name: name,
               date: today,
-              status: status, // success / failed-will-retry / form-closed-will-retry
+              status: status,
               error: error,
               createdAt: new Date()
             });
             console.log(`LOG: ${name} = ${status}`);
           }
 
-          // ---------- Book One User ----------
-          async function bookOneUser(browser, formUrl, user) {
-            const name = user.name;
-            const category = user.category || user.Category || '';
-            console.log(`\n--- Booking for: ${name} | Category: ${category} ---`);
+          async function clickOptionByText(page, wantedText, labelForLog) {
+            const wanted = wantedText.toString().trim();
+            if (!wanted) return false;
+            const exact = page.locator('label, div[role="radio"]').filter({ hasText: wanted }).first();
+            if (await exact.count() > 0) {
+              const txt = (await exact.innerText().catch(() => '')).trim();
+              if (txt.length < 60) {
+                await exact.click();
+                console.log(`${labelForLog} clicked: ${wanted}`);
+                return true;
+              }
+            }
+            const all = page.locator('label, div[role="radio"]');
+            const count = await all.count();
+            for (let i = 0; i < count; i++) {
+              const txt = (await all.nth(i).innerText().catch(() => '')).trim();
+              if (txt.toLowerCase() === wanted.toLowerCase()) {
+                await all.nth(i).click();
+                console.log(`${labelForLog} clicked via loop: ${wanted}`);
+                return true;
+              }
+            }
+            console.log(`${labelForLog} NOT FOUND: ${wanted} | Total options found: ${count}`);
+            return false;
+          }
 
+          async function bookOneUser(browser, formUrl, user, diningFromBooking) {
+            const name = user.name;
+            const category = (user.category || user.Category || '').toString().trim();
+            const dining = (diningFromBooking || user.dining || user.Dining || user.diningOption || '').toString().trim();
+            console.log(`\n--- Booking for: ${name} | Category: ${category} | Dining: ${dining} ---`);
             const context = await browser.newContext({
               userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             });
             const page = await context.newPage();
-
             try {
               await page.goto(formUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
               await page.waitForTimeout(4000);
-
-              // CHECK 1: Is Form Closed?
               let bodyText = await page.locator('body').innerText().catch(() => '');
               if (/not accepting|closed|no longer accepting|form is closed/i.test(bodyText)) {
-                console.log('Form Closed - will retry in next 30 min run');
+                console.log('Form Closed - will retry next run');
                 await logToFirebase(name, 'form-closed-will-retry', 'Form closed');
                 await context.close();
                 return;
               }
-
-              // STEP 1: NAME - Type and Press Enter
-              // Name field is first text box. We type name + Enter to open Category.
               const nameInput = page.locator('input[type="text"]').first();
               await nameInput.click();
               await nameInput.fill(name);
@@ -95,74 +104,46 @@ jobs:
               await page.keyboard.press('Enter');
               await page.waitForTimeout(3000);
               console.log('Name entered + Enter pressed');
-
-              // STEP 2: CATEGORY - Click by Index
-              // After Enter, Category options appear. We click matching text.
-              // If category is "Veg" etc, click that option.
               if (category) {
-                const catOption = page.locator(`div[role="option"], div[role="radio"], label`).filter({ hasText: category }).first();
-                // Try exact category click, if not found skip
-                const catCount = await catOption.count();
-                if (catCount > 0) {
-                  await catOption.click();
-                  console.log(`Category clicked: ${category}`);
-                } else {
-                  console.log(`Category not found by text, trying by position`);
-                  // Fallback: click 2nd radio group first option if needed
+                const ok = await clickOptionByText(page, category, 'Category');
+                if (!ok) {
+                  await logToFirebase(name, 'failed-will-retry', `Category not found: ${category}`);
+                  await context.close();
+                  return;
                 }
               }
               await page.waitForTimeout(3000);
-
-              // STEP 3: DINING - Appears AFTER Category
-              // Wait for Dining options to load, then click LAST circle
               console.log('Waiting for Dining options...');
               await page.waitForTimeout(3000);
-
-              // Get all radio buttons / circles on page
-              const allRadios = page.locator('div[role="radio"], input[type="radio"]');
-              const radioCount = await allRadios.count();
-              console.log(`Total circles found: ${radioCount}`);
-
-              if (radioCount > 0) {
-                // Last circle = Dining option
-                const lastCircle = allRadios.nth(radioCount - 1);
-                await lastCircle.scrollIntoViewIfNeeded();
-                await lastCircle.click();
-                console.log(`Dining FULL circle clicked = true (last circle #${radioCount})`);
-              } else {
-                // Fallback: click last label
-                const labels = page.locator('label');
-                const labelCount = await labels.count();
-                if (labelCount > 0) {
-                  await labels.nth(labelCount - 1).click();
-                  console.log('Dining clicked via last label');
-                }
+              if (!dining) {
+                console.log('ERROR: No Dining value in Firebase for this user');
+                await logToFirebase(name, 'failed-will-retry', 'No Dining value in Firebase');
+                await context.close();
+                return;
+              }
+              const diningOk = await clickOptionByText(page, dining, 'Dining');
+              if (!diningOk) {
+                await logToFirebase(name, 'failed-will-retry', `Dining not found in form: ${dining}`);
+                await context.close();
+                return;
               }
               await page.waitForTimeout(2000);
-
-              // STEP 4: SUBMIT
               const submitBtn = page.locator('button:has-text("Submit")').first();
               await submitBtn.scrollIntoViewIfNeeded();
               await submitBtn.click();
               console.log('Submit clicked');
               await page.waitForTimeout(5000);
-
-              // STEP 5: CHECK SUCCESS - YOUR SCREENSHOT SCREEN
-              // Success screen shows: "Lunch has been booked."
-              // + "Submit another response"
               let after = await page.locator('body').innerText().catch(() => '');
               console.log('After Submit Text:', after.substring(0, 300));
-
-              if (/lunch has been booked/i.test(after)) {
+              if (/Lunch has been booked/i.test(after)) {
                 console.log('SUCCESS: Lunch has been booked.');
                 await logToFirebase(name, 'success', '');
               } else if (/not accepting|closed/i.test(after)) {
                 await logToFirebase(name, 'form-closed-will-retry', 'Form closed after submit');
               } else {
                 console.log('FAILED: Lunch has been booked. NOT found');
-                await logToFirebase(name, 'failed-will-retry', `No Lunch booked confirmation. After: ${after.substring(0, 200)}`);
+                await logToFirebase(name, 'failed-will-retry', `No confirmation. After: ${after.substring(0, 200)}`);
               }
-
             } catch (e) {
               console.log(`ERROR for ${name}:`, e.message);
               await logToFirebase(name, 'failed-will-retry', e.message.substring(0, 300));
@@ -171,12 +152,9 @@ jobs:
             }
           }
 
-          // ---------- MAIN ----------
           (async () => {
             const today = getTodayIST();
             console.log(`Today IST: ${today}`);
-
-            // Get Form Link from Firebase config/form
             const configDoc = await db.collection('config').doc('form').get();
             const formUrl = configDoc.data()?.url || configDoc.data()?.formUrl;
             if (!formUrl) {
@@ -184,59 +162,48 @@ jobs:
               return;
             }
             console.log(`Form URL: ${formUrl}`);
-
             const browser = await chromium.launch({ headless: true });
-
-            // Get all users
             const usersSnap = await db.collection('users').get();
-
             for (const doc of usersSnap.docs) {
               const user = doc.data();
               const name = user.name;
               if (!name) continue;
-
-              // CHECK A: Is this person selected for TODAY?
               const bookedSnap = await db.collection('bookings')
                 .where('date', '==', today)
                 .where('name', '==', name).get();
-
               if (bookedSnap.empty) {
-                console.log(`SKIP ${name} - Not selected for today ${today}`);
+                console.log(`SKIP ${name} - Not selected for today`);
                 continue;
               }
-
-              // CHECK B: Is status Booked / Yes / Green?
               let isBookedAsked = false;
+              let diningFromBooking = '';
               bookedSnap.forEach(d => {
-                const s = (d.data().status || 'Booked').toString().toLowerCase();
+                const data = d.data();
+                const s = (data.status || 'Booked').toString().toLowerCase();
                 if (s === 'booked' || s === 'pending' || s === 'selected' || s === 'yes' || s === 'green') isBookedAsked = true;
+                if (data.dining || data.Dining) diningFromBooking = (data.dining || data.Dining).toString();
               });
               if (!isBookedAsked) {
                 console.log(`SKIP ${name} - Status not Booked`);
                 continue;
               }
-
-              // CHECK C: DUPLICATE CHECK - Already success TODAY?
-              // This is how 30-min run avoids duplicate.
-              // Run 1 books -> saves success. Run 2 at +30 min sees success -> SKIP.
-              // Tomorrow date changes, so tomorrow check looks for tomorrow success only.
               const alreadySnap = await db.collection('auto_book_log')
                 .where('date', '==', today)
                 .where('name', '==', name)
                 .where('status', '==', 'success').get();
-
               if (!alreadySnap.empty) {
-                console.log(`SKIP ${name} - Already success today, no duplicate booking`);
+                console.log(`SKIP ${name} - Already success today, no duplicate`);
                 continue;
               }
-
-              // If all checks pass, book now
-              await bookOneUser(browser, formUrl, user);
+              await bookOneUser(browser, formUrl, user, diningFromBooking);
               await new Promise(r => setTimeout(r, 2000));
             }
-
             await browser.close();
             console.log('All done for today run');
           })();
           EOF
-          node book.js
+
+      - name: Run Auto Booking
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node book.js
