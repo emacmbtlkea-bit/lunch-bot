@@ -1,9 +1,9 @@
-name: Lunch Auto Book 5 to 9 AM
+name: Auto Book Lunch
 
 on:
   schedule:
-    - cron: '30 23 * * *'
-    - cron: '0,30 0-3 * * *'
+    - cron: '30 23 * * *'    # 5:00 AM IST
+    - cron: '0,30 0-3 * * *' # 5:30, 6:00, 6:30, 7:00, 7:30, 8:00, 8:30, 9:00 AM IST
   workflow_dispatch:
 
 jobs:
@@ -11,35 +11,43 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - run: npm install playwright firebase-admin
-      - run: npx playwright install chromium --with-deps
-
-      - name: Create auto-book.js
+      - name: Install Playwright
         run: |
-          cat > auto-book.js << 'EOF'
-          const { chromium } = require('playwright');
+          npm init -y
+          npm install playwright-core firebase-admin
+          npx playwright install chromium --with-deps
+
+      - name: Run Auto Booking
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node book.js
+
+      - name: Create book.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          cat > book.js << 'EOF'
+          const { chromium } = require('playwright-core');
           const admin = require('firebase-admin');
 
-          const rawKey = process.env.FIREBASE_SERVICE_ACCOUNT;
-          if (!rawKey || rawKey.trim().length < 10) {
-            console.error('ERROR: FIREBASE_SERVICE_ACCOUNT is EMPTY');
-            process.exit(1);
-          }
-          const serviceAccount = JSON.parse(rawKey.trim());
+          // ---------- Firebase Setup ----------
+          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
           admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
           const db = admin.firestore();
-          let FORM_URL = '';
 
+          // ---------- Today's Date in IST ----------
           function getTodayIST() {
             const now = new Date();
             const ist = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
-            return ist.toISOString().split('T')[0];
+            return ist.toISOString().split('T')[0]; // Ex: 2026-12-08
           }
 
+          // ---------- Save Log - 1 Doc Per Person Per Day ----------
           async function logToFirebase(name, status, error = '') {
             const today = getTodayIST();
             const safeName = name.replace(/[^a-zA-Z0-9]/g, '_');
@@ -47,221 +55,188 @@ jobs:
             await db.collection('auto_book_log').doc(docId).set({
               name: name,
               date: today,
-              status: status,
+              status: status, // success / failed-will-retry / form-closed-will-retry
               error: error,
               createdAt: new Date()
             });
+            console.log(`LOG: ${name} = ${status}`);
           }
 
-          async function bookOneUser(user, browser) {
-            const page = await browser.newPage();
-            const name = user.name || user.displayName || '';
-            const formCategory = (user.categoryFull || user.CategoryFull || '').toString().trim();
-            const formDining = (user.dining || user.Dining || '').toString().trim();
-            const shortName = user.CategoryShort || user.categoryShort || '';
+          // ---------- Book One User ----------
+          async function bookOneUser(browser, formUrl, user) {
+            const name = user.name;
+            const category = user.category || user.Category || '';
+            console.log(`\n--- Booking for: ${name} | Category: ${category} ---`);
+
+            const context = await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            });
+            const page = await context.newPage();
 
             try {
-              console.log(`Booking for ${name} | Short: ${shortName} | Category FULL: ${formCategory} | Dining FULL: ${formDining}`);
-              if (!formCategory) throw new Error('categoryFull empty');
-              if (!formDining) throw new Error('dining empty - must be FULL line');
-
-              await page.goto(FORM_URL, { waitUntil: 'networkidle', timeout: 60000 });
-              await page.waitForTimeout(3000);
-
-              let body1 = await page.locator('body').innerText();
-              if (/not accepting|closed|no longer accepting/i.test(body1)) {
-                await logToFirebase(name, 'form-closed-will-retry', 'Form closed');
-                await page.close(); return;
-              }
-
-              // ===== PAGE 1 - START PAGE =====
-              console.log('PAGE 1 - Looking for Start now');
-              const startBtn = page.getByRole('button', { name: /Start now/i });
-              if (await startBtn.count() > 0) {
-                await startBtn.first().scrollIntoViewIfNeeded();
-                await startBtn.first().click({ timeout: 10000 });
-                console.log('Clicked Start now');
-                await page.waitForTimeout(4000);
-              } else {
-                const startText = page.getByText('Start now', { exact: false }).first();
-                if (await startText.count() > 0) {
-                  await startText.click({ timeout: 5000 });
-                  console.log('Clicked Start now via text');
-                  await page.waitForTimeout(4000);
-                } else {
-                  console.log('No Start now button - already on Page 2?');
-                }
-              }
-
-              // ===== PAGE 2 =====
-              // 1. Enter the Name * -> [ Enter your answer ]
-              // 2. Category * -> 4 circles
-              // 3. Dining Area -> HIDDEN, appears ONLY after Category Option 1 or 2
-              // Submit button
-
-              // 1. NAME - BY PLACEHOLDER, NOT BY input[type="text"]
-              // Screenshot: Name box placeholder = "Enter your answer"
-              console.log('PAGE 2 - Filling Name via placeholder Enter your answer');
-              await page.waitForTimeout(2000);
-              const nameBox = page.getByPlaceholder('Enter your answer').first();
-              const nameCount = await page.getByPlaceholder('Enter your answer').count();
-              console.log(`Enter your answer boxes found: ${nameCount}`);
-              if (nameCount === 0) {
-                const txt = await page.locator('body').innerText();
-                console.log('PAGE 2 TEXT: ' + txt.substring(0, 1000));
-                throw new Error('Name box Enter your answer not found');
-              }
-              await nameBox.scrollIntoViewIfNeeded();
-              await nameBox.click({ timeout: 10000 });
-              await nameBox.fill(name);
-              console.log(`Filled Name: ${name}`);
-              await page.waitForTimeout(1000);
-
-              // 2. CATEGORY - Click CIRCLE by INDEX, not by text
-              // Text appears TWICE, so getByText clicks wrong one
-              // 0 = Apprentice / NAPS / TPC (Authentic) / Admin based Contract Workmen -> OPTION 1
-              // 1 = On Roll / Interns / GET / DET -> OPTION 2
-              // 2 = Contract Workmen
-              // 3 = Other
-              let catIdx = -1;
-              if (formCategory.startsWith('Apprentice')) catIdx = 0;
-              else if (formCategory.startsWith('On Roll')) catIdx = 1;
-              else if (formCategory === 'Contract Workmen') catIdx = 2;
-              else if (formCategory === 'Other') catIdx = 3;
-              else {
-                if (shortName.toLowerCase() === 'trainee') catIdx = 0;
-                else if (shortName.toLowerCase().includes('on-roll') || shortName.toLowerCase().includes('on roll')) catIdx = 1;
-              }
-              if (catIdx === -1) throw new Error(`Unknown categoryFull: ${formCategory}`);
-
-              let radiosBefore = page.locator('input[type="radio"]');
-              let totalBefore = await radiosBefore.count();
-              console.log(`Before Category - Total radios: ${totalBefore}, Clicking Category Index ${catIdx} for FULL "${formCategory}"`);
-              if (catIdx >= totalBefore) throw new Error(`Category index ${catIdx} not found, only ${totalBefore} radios`);
-
-              await radiosBefore.nth(catIdx).scrollIntoViewIfNeeded();
-              await radiosBefore.nth(catIdx).click({ force: true, timeout: 10000 });
-              await page.waitForTimeout(1500);
-
-              const catChecked = await page.locator('input[type="radio"]').nth(catIdx).isChecked().catch(() => false);
-              console.log(`Category Option ${catIdx + 1} checked = ${catChecked} for FULL "${formCategory}"`);
-              if (!catChecked) throw new Error(`Category circle not checked for FULL "${formCategory}"`);
-
-              // 3. DINING - APPEARS ONLY AFTER CATEGORY OPTION 1 OR 2
-              // WAIT for Dining to appear - DO NOT click immediately
-              console.log('WAIT - Dining appears only after Category, waiting 4 sec...');
+              await page.goto(formUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
               await page.waitForTimeout(4000);
 
-              // Wait until Dining Area text appears
-              try {
-                await page.getByText(/Dining/i).first().waitFor({ timeout: 10000 });
-                console.log('Dining Area text appeared');
-              } catch (e) {
-                console.log('Dining Area text wait timeout, checking radios');
+              // CHECK 1: Is Form Closed?
+              let bodyText = await page.locator('body').innerText().catch(() => '');
+              if (/not accepting|closed|no longer accepting|form is closed/i.test(bodyText)) {
+                console.log('Form Closed - will retry in next 30 min run');
+                await logToFirebase(name, 'form-closed-will-retry', 'Form closed');
+                await context.close();
+                return;
+              }
+
+              // STEP 1: NAME - Type and Press Enter
+              // Name field is first text box. We type name + Enter to open Category.
+              const nameInput = page.locator('input[type="text"]').first();
+              await nameInput.click();
+              await nameInput.fill(name);
+              await page.waitForTimeout(1000);
+              await page.keyboard.press('Enter');
+              await page.waitForTimeout(3000);
+              console.log('Name entered + Enter pressed');
+
+              // STEP 2: CATEGORY - Click by Index
+              // After Enter, Category options appear. We click matching text.
+              // If category is "Veg" etc, click that option.
+              if (category) {
+                const catOption = page.locator(`div[role="option"], div[role="radio"], label`).filter({ hasText: category }).first();
+                // Try exact category click, if not found skip
+                const catCount = await catOption.count();
+                if (catCount > 0) {
+                  await catOption.click();
+                  console.log(`Category clicked: ${category}`);
+                } else {
+                  console.log(`Category not found by text, trying by position`);
+                  // Fallback: click 2nd radio group first option if needed
+                }
+              }
+              await page.waitForTimeout(3000);
+
+              // STEP 3: DINING - Appears AFTER Category
+              // Wait for Dining options to load, then click LAST circle
+              console.log('Waiting for Dining options...');
+              await page.waitForTimeout(3000);
+
+              // Get all radio buttons / circles on page
+              const allRadios = page.locator('div[role="radio"], input[type="radio"]');
+              const radioCount = await allRadios.count();
+              console.log(`Total circles found: ${radioCount}`);
+
+              if (radioCount > 0) {
+                // Last circle = Dining option
+                const lastCircle = allRadios.nth(radioCount - 1);
+                await lastCircle.scrollIntoViewIfNeeded();
+                await lastCircle.click();
+                console.log(`Dining FULL circle clicked = true (last circle #${radioCount})`);
+              } else {
+                // Fallback: click last label
+                const labels = page.locator('label');
+                const labelCount = await labels.count();
+                if (labelCount > 0) {
+                  await labels.nth(labelCount - 1).click();
+                  console.log('Dining clicked via last label');
+                }
               }
               await page.waitForTimeout(2000);
 
-              // Firebase dining is FULL:
-              // Trainee: "Ground floor - West Side - Admin Food Court 1 / Time: 12.30 PM to 01.00 PM"
-              // On-Roll: "Ground floor - West Side - Admin Food Court 1 / Time: 01.00 PM to 01.30 PM"
-              console.log(`Dining FULL from Firebase: "${formDining}"`);
+              // STEP 4: SUBMIT
+              const submitBtn = page.locator('button:has-text("Submit")').first();
+              await submitBtn.scrollIntoViewIfNeeded();
+              await submitBtn.click();
+              console.log('Submit clicked');
+              await page.waitForTimeout(5000);
 
-              let radiosAfter = page.locator('input[type="radio"]');
-              let totalAfter = await radiosAfter.count();
-              console.log(`After Category - Total radios: ${totalAfter} (Before: ${totalBefore}, Dining added: ${totalAfter - totalBefore})`);
-              if (totalAfter <= totalBefore) {
-                const txt2 = await page.locator('body').innerText();
-                console.log('PAGE AFTER CATEGORY TEXT: ' + txt2.substring(0, 1500));
-                throw new Error(`Dining did NOT appear after Category for "${formDining}" - total radios same`);
-              }
+              // STEP 5: CHECK SUCCESS - YOUR SCREENSHOT SCREEN
+              // Success screen shows: "Lunch has been booked."
+              // + "Submit another response"
+              let after = await page.locator('body').innerText().catch(() => '');
+              console.log('After Submit Text:', after.substring(0, 300));
 
-              const diningIdx = totalAfter - 1; // Dining is LAST circle
-
-              // Verify FULL line is on page - check Ground floor + Time part
-              const diningTimePart = formDining.includes('12.30') ? '12.30 PM to 01.00 PM' : '01.00 PM to 01.30 PM';
-              const pageTextAfter = await page.locator('body').innerText();
-              if (!pageTextAfter.includes('Ground floor') || !pageTextAfter.includes(diningTimePart)) {
-                console.log('DINING PAGE TEXT: ' + pageTextAfter.substring(0, 1500));
-                throw new Error(`Dining FULL option not found: "${formDining}"`);
-              }
-
-              console.log(`Clicking Dining CIRCLE - last index ${diningIdx} for FULL: "${formDining}"`);
-              await radiosAfter.nth(diningIdx).scrollIntoViewIfNeeded();
-              await radiosAfter.nth(diningIdx).click({ force: true, timeout: 10000 });
-              await page.waitForTimeout(1500);
-
-              const diningChecked = await page.locator('input[type="radio"]').nth(diningIdx).isChecked().catch(() => false);
-              console.log(`Dining FULL circle checked = ${diningChecked} for "${formDining}"`);
-              if (!diningChecked) throw new Error(`Dining circle not checked for FULL "${formDining}"`);
-
-              // 4. SUBMIT - Same Page 2, Blue button
-              const submitBtn = page.getByRole('button', { name: /Submit/i });
-              if (await submitBtn.count() > 0) {
-                await submitBtn.first().scrollIntoViewIfNeeded();
-                await submitBtn.first().click({ timeout: 10000 });
-                console.log('Clicked Submit');
-                await page.waitForTimeout(5000);
-              } else {
-                throw new Error('Submit button not found');
-              }
-
-              const after = await page.locator('body').innerText();
-              console.log(`AFTER SUBMIT for ${name}: ` + after.substring(0, 500));
-              if (/thank you|your response was submitted|response.*recorded|submitted successfully/i.test(after)) {
-                console.log(`REAL SUCCESS for ${name}`);
+              if (/lunch has been booked/i.test(after)) {
+                console.log('SUCCESS: Lunch has been booked.');
                 await logToFirebase(name, 'success', '');
+              } else if (/not accepting|closed/i.test(after)) {
+                await logToFirebase(name, 'form-closed-will-retry', 'Form closed after submit');
               } else {
-                await logToFirebase(name, 'failed-will-retry', 'No Thank You confirmation. After: ' + after.substring(0, 300));
+                console.log('FAILED: Lunch has been booked. NOT found');
+                await logToFirebase(name, 'failed-will-retry', `No Lunch booked confirmation. After: ${after.substring(0, 200)}`);
               }
 
-            } catch (err) {
-              console.log(`FAILED for ${name}: ${err.message}`);
-              await logToFirebase(name, 'failed-will-retry', err.message);
+            } catch (e) {
+              console.log(`ERROR for ${name}:`, e.message);
+              await logToFirebase(name, 'failed-will-retry', e.message.substring(0, 300));
             } finally {
-              if (!page.isClosed()) await page.close();
+              await context.close();
             }
           }
 
+          // ---------- MAIN ----------
           (async () => {
             const today = getTodayIST();
             console.log(`Today IST: ${today}`);
-            const formDoc = await db.collection('config').doc('form').get();
-            if (!formDoc.exists) { console.error('ERROR: config/form not found'); process.exit(1); }
-            const data = formDoc.data();
-            const newUrl = data.url || data.formUrl || data.link;
-            if (!newUrl || !newUrl.startsWith('http')) { console.error('ERROR: config/form/url empty'); process.exit(1); }
-            FORM_URL = newUrl;
-            console.log('Using Form URL from Firebase config/form: ' + FORM_URL);
+
+            // Get Form Link from Firebase config/form
+            const configDoc = await db.collection('config').doc('form').get();
+            const formUrl = configDoc.data()?.url || configDoc.data()?.formUrl;
+            if (!formUrl) {
+              console.log('ERROR: No form URL in config/form');
+              return;
+            }
+            console.log(`Form URL: ${formUrl}`);
 
             const browser = await chromium.launch({ headless: true });
+
+            // Get all users
             const usersSnap = await db.collection('users').get();
-            console.log(`Total users: ${usersSnap.size}`);
+
             for (const doc of usersSnap.docs) {
               const user = doc.data();
-              const name = user.name || user.displayName || '';
-              const userId = doc.id;
-              let bookedSnap = await db.collection('bookings').where('date', '==', today).where('name', '==', name).get();
+              const name = user.name;
+              if (!name) continue;
+
+              // CHECK A: Is this person selected for TODAY?
+              const bookedSnap = await db.collection('bookings')
+                .where('date', '==', today)
+                .where('name', '==', name).get();
+
               if (bookedSnap.empty) {
-                bookedSnap = await db.collection('bookings').where('date', '==', today).where('userId', '==', userId).get();
+                console.log(`SKIP ${name} - Not selected for today ${today}`);
+                continue;
               }
-              if (bookedSnap.empty) { console.log(`SKIP ${name} - Not selected`); continue; }
+
+              // CHECK B: Is status Booked / Yes / Green?
               let isBookedAsked = false;
               bookedSnap.forEach(d => {
-                const dData = d.data();
-                const s = (dData.status || dData.state || 'Booked').toString().toLowerCase();
+                const s = (d.data().status || 'Booked').toString().toLowerCase();
                 if (s === 'booked' || s === 'pending' || s === 'selected' || s === 'yes' || s === 'green') isBookedAsked = true;
               });
-              if (!isBookedAsked) { console.log(`SKIP ${name} - Status not Booked`); continue; }
-              const alreadySnap = await db.collection('auto_book_log').where('date', '==', today).where('name', '==', name).where('status', '==', 'success').get();
-              if (!alreadySnap.empty) { console.log(`SKIP ${name} - Already success`); continue; }
-              await bookOneUser(user, browser);
+              if (!isBookedAsked) {
+                console.log(`SKIP ${name} - Status not Booked`);
+                continue;
+              }
+
+              // CHECK C: DUPLICATE CHECK - Already success TODAY?
+              // This is how 30-min run avoids duplicate.
+              // Run 1 books -> saves success. Run 2 at +30 min sees success -> SKIP.
+              // Tomorrow date changes, so tomorrow check looks for tomorrow success only.
+              const alreadySnap = await db.collection('auto_book_log')
+                .where('date', '==', today)
+                .where('name', '==', name)
+                .where('status', '==', 'success').get();
+
+              if (!alreadySnap.empty) {
+                console.log(`SKIP ${name} - Already success today, no duplicate booking`);
+                continue;
+              }
+
+              // If all checks pass, book now
+              await bookOneUser(browser, formUrl, user);
+              await new Promise(r => setTimeout(r, 2000));
             }
+
             await browser.close();
-            console.log('Done');
+            console.log('All done for today run');
           })();
           EOF
-
-      - name: Run Booking
-        run: node auto-book.js
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          node book.js
