@@ -12,17 +12,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-
       - name: Install Playwright
         run: |
           npm init -y
           npm install playwright-core firebase-admin
           npx playwright install chromium --with-deps
-
       - name: Create book.js
         run: |
           cat > book.js << 'EOF'
@@ -80,7 +77,18 @@ jobs:
           }
 
           async function bookOneUser(browser, formUrl, user, diningFromBooking) {
-            const name = user.name;
+            const originalName = (user.name || '').toString().trim();
+            // NAME RULE 1-40: You said name will always be below 40, but we still check for safety
+            if (!originalName || originalName.length < 1) {
+              console.log('SKIP - Name empty, Form needs 1 to 40 chars');
+              return;
+            }
+            let name = originalName;
+            if (name.length > 40) {
+              console.log(`Name ${name.length} chars is over 40, cutting to 40`);
+              name = name.substring(0, 40);
+            }
+            console.log(`Name to type: "${name}" Length: ${name.length} - OK, inside 1-40`);
             const category = (user.category || user.Category || '').toString().trim();
             const dining = (diningFromBooking || user.dining || user.Dining || user.diningOption || '').toString().trim();
             console.log(`\n========== Booking for: ${name} | Category: ${category} | Dining: ${dining} ==========`);
@@ -93,10 +101,29 @@ jobs:
               await page.waitForTimeout(8000);
               let bodyText = await page.locator('body').innerText().catch(() => '');
               if (/not accepting|closed|no longer accepting|form is closed|sign in|sign-in|please sign/i.test(bodyText)) {
-                console.log('Form Closed or Sign-in - will retry next run');
-                await logToFirebase(name, 'form-closed-will-retry', 'Form closed or sign-in');
+                await logToFirebase(originalName, 'form-closed-will-retry', 'Form closed or sign-in');
                 return;
               }
+
+              // --- STEP 0: CLICK START - PAGE 1 TO PAGE 2 ---
+              // This was the blunder before. Old code skipped this.
+              // Page 1 has ONLY Start button, no Name box. So we must click Start first.
+              const startBtn = page.locator('button:has-text("Start")').first();
+              if (await startBtn.count() > 0) {
+                console.log('Page 1 found - Start button visible - Clicking Start...');
+                await startBtn.scrollIntoViewIfNeeded().catch(() => {});
+                await startBtn.click({ timeout: 15000 });
+                console.log('Start clicked - Waiting 6 sec for Page 2 to load...');
+                await page.waitForTimeout(6000);
+                bodyText = await page.locator('body').innerText().catch(() => '');
+                console.log('Page 2 Text after Start:', bodyText.substring(0, 250));
+              } else {
+                console.log('No Start button - Already on Page 2, continuing...');
+              }
+
+              // --- STEP 1: NAME - PAGE 2 ---
+              // Now we are on Page 2, Name box is here
+              // Screenshot shows placeholder = "Enter your answer"
               let nameInput = page.locator('input[placeholder="Enter your answer"]').first();
               if (await nameInput.count() === 0) {
                 nameInput = page.locator('input[type="text"]').first();
@@ -104,7 +131,7 @@ jobs:
               try {
                 await nameInput.waitFor({ state: 'visible', timeout: 60000 });
               } catch (e) {
-                await logToFirebase(name, 'failed-will-retry', 'Name box not loaded in 60 sec');
+                await logToFirebase(originalName, 'failed-will-retry', 'Name box not loaded after Start in 60 sec');
                 return;
               }
               await nameInput.click();
@@ -112,27 +139,36 @@ jobs:
               await page.waitForTimeout(1000);
               await page.keyboard.press('Enter');
               await page.waitForTimeout(3000);
-              console.log('Name entered');
+              console.log('Name entered on Page 2');
+
+              // --- STEP 2: CATEGORY - PAGE 2 ---
+              // Your Category is very long: Apprentice / NAPS / TPC (Authentic) / Admin based Contract Workmen
+              // Old code blocked it because length < 60. New code has NO length limit.
               if (category) {
                 const ok = await clickOptionByText(page, category, 'Category');
                 if (!ok) {
-                  await logToFirebase(name, 'failed-will-retry', `Category not found: ${category}`);
+                  await logToFirebase(originalName, 'failed-will-retry', `Category not found: ${category}`);
                   return;
                 }
               } else {
-                await logToFirebase(name, 'failed-will-retry', 'No Category in Firebase');
+                await logToFirebase(originalName, 'failed-will-retry', 'No Category in Firebase');
                 return;
               }
               await page.waitForTimeout(5000);
+
+              // --- STEP 3: DINING - PAGE 2 ---
+              // Dining only appears AFTER Category is selected
               if (!dining) {
-                await logToFirebase(name, 'failed-will-retry', 'No Dining value in Firebase');
+                await logToFirebase(originalName, 'failed-will-retry', 'No Dining value in Firebase');
                 return;
               }
               const diningOk = await clickOptionByText(page, dining, 'Dining');
               if (!diningOk) {
-                await logToFirebase(name, 'failed-will-retry', `Dining not found: ${dining}`);
+                await logToFirebase(originalName, 'failed-will-retry', `Dining not found: ${dining}`);
                 return;
               }
+
+              // --- STEP 4: SUBMIT - PAGE 2 ---
               await page.waitForTimeout(2000);
               const submitBtn = page.locator('button:has-text("Submit")').first();
               await submitBtn.scrollIntoViewIfNeeded();
@@ -142,15 +178,15 @@ jobs:
               let after = await page.locator('body').innerText().catch(() => '');
               console.log('After Submit:', after.substring(0, 300));
               if (/Lunch has been booked/i.test(after)) {
-                await logToFirebase(name, 'success', '');
+                await logToFirebase(originalName, 'success', '');
               } else if (/not accepting|closed/i.test(after)) {
-                await logToFirebase(name, 'form-closed-will-retry', 'Form closed after submit');
+                await logToFirebase(originalName, 'form-closed-will-retry', 'Form closed after submit');
               } else {
-                await logToFirebase(name, 'failed-will-retry', `No confirmation. After: ${after.substring(0, 200)}`);
+                await logToFirebase(originalName, 'failed-will-retry', `No confirmation. After: ${after.substring(0, 200)}`);
               }
             } catch (e) {
-              console.log(`ERROR for ${name}:`, e.message);
-              await logToFirebase(name, 'failed-will-retry', e.message.substring(0, 300));
+              console.log(`ERROR for ${originalName}:`, e.message);
+              await logToFirebase(originalName, 'failed-will-retry', e.message.substring(0, 300));
             } finally {
               await context.close().catch(() => {});
             }
@@ -161,10 +197,7 @@ jobs:
             console.log(`Today IST: ${today}`);
             const configDoc = await db.collection('config').doc('form').get();
             const formUrl = configDoc.data()?.url || configDoc.data()?.formUrl;
-            if (!formUrl) {
-              console.log('ERROR: No form URL in config/form');
-              return;
-            }
+            if (!formUrl) { console.log('ERROR: No form URL in config/form'); return; }
             console.log(`Form URL: ${formUrl}`);
             const browser = await chromium.launch({ headless: true });
             const usersSnap = await db.collection('users').get();
@@ -172,13 +205,8 @@ jobs:
               const user = doc.data();
               const name = user.name;
               if (!name) continue;
-              const bookedSnap = await db.collection('bookings')
-                .where('date', '==', today)
-                .where('name', '==', name).get();
-              if (bookedSnap.empty) {
-                console.log(`SKIP ${name} - Not selected for today`);
-                continue;
-              }
+              const bookedSnap = await db.collection('bookings').where('date', '==', today).where('name', '==', name).get();
+              if (bookedSnap.empty) { console.log(`SKIP ${name} - Not selected for today`); continue; }
               let isBookedAsked = false;
               let diningFromBooking = '';
               bookedSnap.forEach(d => {
@@ -187,18 +215,9 @@ jobs:
                 if (s === 'booked' || s === 'pending' || s === 'selected' || s === 'yes' || s === 'green') isBookedAsked = true;
                 if (data.dining || data.Dining) diningFromBooking = (data.dining || data.Dining).toString();
               });
-              if (!isBookedAsked) {
-                console.log(`SKIP ${name} - Status not Booked (Cancelled)`);
-                continue;
-              }
-              const alreadySnap = await db.collection('auto_book_log')
-                .where('date', '==', today)
-                .where('name', '==', name)
-                .where('status', '==', 'success').get();
-              if (!alreadySnap.empty) {
-                console.log(`SKIP ${name} - Already success today`);
-                continue;
-              }
+              if (!isBookedAsked) { console.log(`SKIP ${name} - Status not Booked (Cancelled)`); continue; }
+              const alreadySnap = await db.collection('auto_book_log').where('date', '==', today).where('name', '==', name).where('status', '==', 'success').get();
+              if (!alreadySnap.empty) { console.log(`SKIP ${name} - Already success today`); continue; }
               await bookOneUser(browser, formUrl, user, diningFromBooking);
               await new Promise(r => setTimeout(r, 2000));
             }
@@ -206,7 +225,6 @@ jobs:
             console.log('All done for today run');
           })();
           EOF
-
       - name: Run Auto Booking
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
