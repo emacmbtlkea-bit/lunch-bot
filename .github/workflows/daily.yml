@@ -118,14 +118,29 @@ jobs:
                 await logToFirebase(originalName, 'form-closed-will-retry', 'Form closed or sign-in');
                 return;
               }
-              // STEP 0: START - Page 1 to Page 2
-              const startBtn = page.locator('button:has-text("Start")').first();
-              if (await startBtn.count() > 0) {
-                console.log('Page 1 - Clicking Start...');
-                await startBtn.scrollIntoViewIfNeeded().catch(() => {});
-                await startBtn.click({ timeout: 15000 });
-                await page.waitForTimeout(6000);
-              } else { console.log('No Start button - Already on Page 2'); }
+              // STEP 0: START - Page 1 to Page 2 - FIXED ONLY THIS PART
+              // OLD: button:has-text("Start").first() -> picked hidden <button class="css-184">, timed out 15s
+              // NEW: Exact "Start now" only, getByRole first, wait for VISIBLE, then scroll + click
+              // If no Start now button, already on Page 2 - same logic as before
+              {
+                let startBtn = page.getByRole('button', { name: 'Start now' });
+                if (await startBtn.count() === 0) startBtn = page.locator('button:has-text("Start now")');
+                if (await startBtn.count() === 0) startBtn = page.locator(':text("Start now")');
+                // Only use first VISIBLE one, not first in DOM
+                let visibleBtn = null;
+                const totalStart = await startBtn.count();
+                for (let k = 0; k < totalStart; k++) {
+                  const cand = startBtn.nth(k);
+                  if (await cand.isVisible().catch(() => false)) { visibleBtn = cand; break; }
+                }
+                if (visibleBtn) {
+                  console.log('Page 1 - Clicking Start now...');
+                  await visibleBtn.scrollIntoViewIfNeeded().catch(() => {});
+                  await visibleBtn.waitFor({ state: 'visible', timeout: 15000 });
+                  await visibleBtn.click({ timeout: 15000 });
+                  await page.waitForTimeout(6000);
+                } else { console.log('No Start now button - Already on Page 2'); }
+              }
               // STEP 1: NAME - Page 2, 1-40 chars, your names below 40
               let nameInput = page.locator('input[placeholder="Enter your answer"]').first();
               if (await nameInput.count() === 0) nameInput = page.locator('input[type="text"]').first();
